@@ -1,14 +1,11 @@
 
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { parse } = require("csv-parse/sync");
 
 const prisma = require("../config/prisma");
-
-const {
-  mapDealer,
-  mapVehicle,
-} = require("./vehicleMapper");
+const { mapDealer, mapVehicle } = require("./vehicleMapper");
 
 const FEED_DIR = path.resolve(
   process.cwd(),
@@ -19,70 +16,203 @@ const INBOX_DIR = path.join(FEED_DIR, "inbox");
 const PROCESSED_DIR = path.join(FEED_DIR, "processed");
 const FAILED_DIR = path.join(FEED_DIR, "failed");
 
-const MIN_AGE_SECONDS = Number(
-  process.env.FEED_MIN_AGE_SECONDS ?? 0
-);
-
-const MIN_RATIO = Number(
-  process.env.FEED_MIN_RATIO ?? 0.2
-);
+const MIN_AGE_SECONDS = Number(process.env.FEED_MIN_AGE_SECONDS || 0);
 
 const FULL_SNAPSHOT =
-  String(process.env.FEED_FULL_SNAPSHOT).toLowerCase() === "true";
+  String(process.env.FEED_FULL_SNAPSHOT || "false").toLowerCase() === "true";
 
 const ensureFolders = () => {
-  fs.mkdirSync(INBOX_DIR, { recursive: true });
-  fs.mkdirSync(PROCESSED_DIR, { recursive: true });
-  fs.mkdirSync(FAILED_DIR, { recursive: true });
+  [INBOX_DIR, PROCESSED_DIR, FAILED_DIR].forEach((directory) => {
+    fs.mkdirSync(directory, { recursive: true });
+  });
 };
 
 const getDestinationPath = (directory, fileName) => {
+  const originalPath = path.join(directory, fileName);
+
+  if (!fs.existsSync(originalPath)) {
+    return originalPath;
+  }
+
   const extension = path.extname(fileName);
   const baseName = path.basename(fileName, extension);
 
-  let destination = path.join(directory, fileName);
-
-  if (fs.existsSync(destination)) {
-    destination = path.join(
-      directory,
-      `${baseName}_${Date.now()}${extension}`
-    );
-  }
-
-  return destination;
+  return path.join(
+    directory,
+    `${baseName}_${Date.now()}${extension}`
+  );
 };
 
-const moveFile = (source, destinationDirectory) => {
-  const destination = getDestinationPath(
+const moveFile = (sourcePath, destinationDirectory) => {
+  fs.mkdirSync(destinationDirectory, { recursive: true });
+
+  const destinationPath = getDestinationPath(
     destinationDirectory,
-    path.basename(source)
+    path.basename(sourcePath)
   );
 
-  fs.renameSync(source, destination);
+  fs.renameSync(sourcePath, destinationPath);
 
-  return destination;
+  return destinationPath;
+};
+
+const calculateFileHash = (filePath) => {
+  const contents = fs.readFileSync(filePath);
+
+  return crypto
+    .createHash("sha256")
+    .update(contents)
+    .digest("hex");
 };
 
 const readCsv = (filePath) => {
-  // Windows-1252 supports the characters used in the feed.
-  const buffer = fs.readFileSync(filePath);
-  const content = new TextDecoder("windows-1252").decode(buffer);
+  const content = fs.readFileSync(filePath).toString("windows-1252");
 
   return parse(content, {
     columns: true,
     bom: true,
     skip_empty_lines: true,
     trim: true,
+    relax_column_count: false,
   });
 };
 
-const validateDealer = (dealer) => {
-  if (!dealer.id || !Number.isInteger(dealer.id)) {
-    throw new Error("Invalid or missing DealerID.");
+const validateMappedRow = (dealer, vehicle, rowNumber) => {
+  const errors = [];
+
+  if (!Number.isInteger(dealer.id)) {
+    errors.push("DealerID must be an integer");
   }
 
-  if (!dealer.name) {
-    throw new Error("Missing Dealer Name.");
+  if (!dealer.name || !String(dealer.name).trim()) {
+    errors.push("Dealer Name is required");
+  }
+
+  if (!vehicle.vin || !String(vehicle.vin).trim()) {
+    errors.push("VIN is required");
+  }
+
+  if (!Number.isInteger(vehicle.year)) {
+    errors.push("Year must be an integer");
+  }
+
+  if (!vehicle.make || !String(vehicle.make).trim()) {
+    errors.push("Make is required");
+  }
+
+  if (!vehicle.model || !String(vehicle.model).trim()) {
+    errors.push("Model is required");
+  }
+
+  if (errors.length) {
+    throw new Error(
+      `CSV row ${rowNumber}: ${errors.join("; ")}`
+    );
+  }
+};
+
+// Claim a file hash in PostgreSQL.
+// The unique index prevents two processes from claiming the same file.
+const claimImport = async (fileName, fileHash) => {
+  let existing = await prisma.importRun.findUnique({
+    where: { fileHash },
+  });
+
+  if (existing) {
+    if (existing.status === "SUCCESS") {
+      return {
+        duplicate: true,
+        importRunId: existing.id,
+      };
+    }
+
+    if (existing.status === "RUNNING") {
+      throw new Error(
+        `This file is already being imported. ImportRun ID: ${existing.id}`
+      );
+    }
+
+    if (existing.status !== "FAILED") {
+      throw new Error(
+        `File hash already exists with status ${existing.status}`
+      );
+    }
+
+    // Reuse the failed record for a controlled retry.
+    const retry = await prisma.importRun.updateMany({
+      where: {
+        id: existing.id,
+        status: "FAILED",
+      },
+      data: {
+        fileName,
+        status: "RUNNING",
+        startedAt: new Date(),
+        finishedAt: null,
+        rowsRead: 0,
+        rowsSkipped: 0,
+        message: "Retry started",
+      },
+    });
+
+    if (retry.count === 1) {
+      return {
+        duplicate: false,
+        importRunId: existing.id,
+      };
+    }
+
+    // Another process may have claimed it in the meantime.
+    existing = await prisma.importRun.findUnique({
+      where: { fileHash },
+    });
+
+    if (existing && existing.status === "SUCCESS") {
+      return {
+        duplicate: true,
+        importRunId: existing.id,
+      };
+    }
+
+    throw new Error("Another process has claimed this file");
+  }
+
+  try {
+    const created = await prisma.importRun.create({
+      data: {
+        fileName,
+        fileHash,
+        status: "RUNNING",
+        rowsRead: 0,
+        rowsSkipped: 0,
+        message: "Import started",
+      },
+    });
+
+    return {
+      duplicate: false,
+      importRunId: created.id,
+    };
+  } catch (error) {
+    // A second process may have created this hash first.
+    if (error.code === "P2002") {
+      existing = await prisma.importRun.findUnique({
+        where: { fileHash },
+      });
+
+      if (existing && existing.status === "SUCCESS") {
+        return {
+          duplicate: true,
+          importRunId: existing.id,
+        };
+      }
+
+      throw new Error(
+        "Another process is already handling this CSV file"
+      );
+    }
+
+    throw error;
   }
 };
 
@@ -90,237 +220,268 @@ const processFile = async (
   filePath,
   { skipAgeCheck = false } = {}
 ) => {
+  ensureFolders();
+
   const fileName = path.basename(filePath);
 
-  let importRun = null;
-  let rowsRead = 0;
-  let rowsSkipped = 0;
-  let insertedCount = 0;
-  let updatedCount = 0;
+  let importRunId = null;
+  let ownsImportRun = false;
+  let databaseCommitted = false;
+  let alreadyImported = false;
 
   try {
-   if (!skipAgeCheck) {
-  const fileAgeSeconds =
-    (Date.now() - fs.statSync(filePath).mtimeMs) / 1000;
-
-  if (fileAgeSeconds < MIN_AGE_SECONDS) {
-    throw new Error(
-      `File is too new. Wait ${Math.ceil(
-        MIN_AGE_SECONDS - fileAgeSeconds
-      )} more seconds.`
-    );
-  }
-}
-
-    const rows = readCsv(filePath);
-
-    rowsRead = rows.length;
-
-    if (rowsRead === 0) {
-      throw new Error("CSV file contains no vehicle records.");
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`File not found: ${filePath}`);
     }
 
-    const mappedRows = [];
-    const vins = new Set();
+    if (!skipAgeCheck) {
+      const ageSeconds =
+        (Date.now() - fs.statSync(filePath).mtimeMs) / 1000;
 
-    let dealer = null;
-
-    for (const row of rows) {
-      try {
-        const currentDealer = mapDealer(row);
-
-        validateDealer(currentDealer);
-
-        if (dealer && dealer.id !== currentDealer.id) {
-          throw new Error(
-            "This importer expects one dealer per CSV file."
-          );
-        }
-
-        dealer = currentDealer;
-
-        const vehicle = mapVehicle(row, currentDealer.id);
-
-        if (vins.has(vehicle.vin)) {
-          throw new Error(`Duplicate VIN: ${vehicle.vin}`);
-        }
-
-        vins.add(vehicle.vin);
-
-        mappedRows.push(vehicle);
-      } catch (error) {
-        rowsSkipped++;
-        console.warn(
-          `Skipping CSV row: ${error.message}`
+      if (ageSeconds < MIN_AGE_SECONDS) {
+        throw new Error(
+          `File is too recent: ${Math.round(ageSeconds)} seconds`
         );
       }
     }
 
-    if (!dealer) {
-      throw new Error("No valid dealer information found.");
-    }
+    // Calculate the hash from the original file bytes.
+    const fileHash = calculateFileHash(filePath);
 
-    if (mappedRows.length === 0) {
-      throw new Error("No valid vehicles found in CSV.");
-    }
+    console.log(`File: ${fileName}`);
+    console.log(`SHA-256: ${fileHash}`);
 
-    // Prevent an unexpectedly small feed from deactivating
-    // a large portion of the current inventory.
-    const existingCount = await prisma.car.count({
-      where: {
-        dealerId: dealer.id,
-        isActive: true,
-      },
-    });
+    // Check and claim this exact file before processing it.
+    const claim = await claimImport(fileName, fileHash);
 
-    if (
-      FULL_SNAPSHOT &&
-      existingCount > 0 &&
-      mappedRows.length < Math.ceil(existingCount * MIN_RATIO)
-    ) {
-      throw new Error(
-        `Feed safety check failed. Existing active cars: ${existingCount}, incoming valid cars: ${mappedRows.length}.`
-      );
-    }
+    importRunId = claim.importRunId;
+    alreadyImported = claim.duplicate;
+    ownsImportRun = !claim.duplicate;
 
-    importRun = await prisma.importRun.create({
-      data: {
+    if (claim.duplicate) {
+      console.log("Duplicate file detected. Import skipped.");
+
+      const processedPath = moveFile(filePath, PROCESSED_DIR);
+
+      return {
+        success: true,
+        duplicate: true,
         fileName,
-        status: "RUNNING",
-        rowsRead,
-        rowsSkipped,
-      },
-    });
-    // Database changes are committed together.
-await prisma.$transaction(async (tx) => {
-  await tx.dealer.upsert({
-    where: {
-      id: dealer.id,
-    },
-    update: {
-      name: dealer.name,
-      address: dealer.address,
-      city: dealer.city,
-      state: dealer.state,
-      zip: dealer.zip,
-      phone: dealer.phone,
-    },
-    create: dealer,
-  });
-
-  // Find existing VINs before updating.
-  const incomingVins = mappedRows.map((vehicle) => vehicle.vin);
-
-  const existingCars = await tx.car.findMany({
-    where: {
-      vin: {
-        in: incomingVins,
-      },
-    },
-    select: {
-      vin: true,
-    },
-  });
-
-  const existingVins = new Set(
-    existingCars.map((car) => car.vin)
-  );
-
-  // Full snapshot: deactivate vehicles missing from this feed.
-  if (FULL_SNAPSHOT) {
-    await tx.car.updateMany({
-      where: {
-        dealerId: dealer.id,
-      },
-      data: {
-        isActive: false,
-      },
-    });
-  }
-
-  for (const vehicle of mappedRows) {
-    if (existingVins.has(vehicle.vin)) {
-      updatedCount++;
-    } else {
-      insertedCount++;
+        fileHash,
+        processedPath,
+      };
     }
 
-    await tx.car.upsert({
+    const rows = readCsv(filePath);
+
+    if (rows.length === 0) {
+      throw new Error("CSV contains no data rows");
+    }
+
+    console.log(`CSV rows found: ${rows.length}`);
+
+    const mappedRows = [];
+    const dealerMap = new Map();
+
+    // Map every row. Any mapping failure fails the entire file.
+    for (let index = 0; index < rows.length; index++) {
+      const rowNumber = index + 2;
+      const row = rows[index];
+
+      try {
+        const dealer = mapDealer(row);
+
+        const vehicle = mapVehicle(row, dealer.id);
+
+        validateMappedRow(dealer, vehicle, rowNumber);
+
+        const previousDealer = dealerMap.get(dealer.id);
+
+        if (
+          previousDealer &&
+          previousDealer.name !== dealer.name
+        ) {
+          throw new Error(
+            `Conflicting dealer names for DealerID ${dealer.id}`
+          );
+        }
+
+        dealerMap.set(dealer.id, dealer);
+
+        mappedRows.push({
+          dealer,
+          vehicle,
+        });
+      } catch (error) {
+        throw new Error(
+          `Unable to process CSV row ${rowNumber}: ${error.message}`
+        );
+      }
+    }
+
+    const uniqueVins = [
+      ...new Set(mappedRows.map((item) => item.vehicle.vin)),
+    ];
+
+    const existingCars = await prisma.car.findMany({
       where: {
-        vin: vehicle.vin,
+        vin: {
+          in: uniqueVins,
+        },
       },
-      update: vehicle,
-      create: vehicle,
-    });
-  }
-});
-
-
-
-
-    await prisma.importRun.update({
-      where: {
-        id: importRun.id,
-      },
-      data: {
-        status: "SUCCESS",
-        finishedAt: new Date(),
-        rowsRead,
-        rowsSkipped,
-        message: `Successfully imported ${mappedRows.length} vehicles.`,
+      select: {
+        vin: true,
       },
     });
 
+    const existingVins = new Set(
+      existingCars.map((car) => car.vin)
+    );
+
+    const seenVins = new Set();
+
+    let insertedCount = 0;
+    let updatedCount = 0;
+
+    for (const item of mappedRows) {
+      const vin = item.vehicle.vin;
+
+      if (existingVins.has(vin) || seenVins.has(vin)) {
+        updatedCount++;
+      } else {
+        insertedCount++;
+      }
+
+      seenVins.add(vin);
+    }
+
+    const dealerIds = [...dealerMap.keys()];
+
+    // All inventory changes and SUCCESS logging commit together.
+    await prisma.$transaction(
+      async (tx) => {
+        for (const dealer of dealerMap.values()) {
+          await tx.dealer.upsert({
+            where: {
+              id: dealer.id,
+            },
+            update: {
+              name: dealer.name,
+              address: dealer.address,
+              city: dealer.city,
+              state: dealer.state,
+              zip: dealer.zip,
+              phone: dealer.phone,
+            },
+            create: dealer,
+          });
+        }
+
+        if (FULL_SNAPSHOT) {
+          for (const dealerId of dealerIds) {
+            await tx.car.updateMany({
+              where: {
+                dealerId,
+              },
+              data: {
+                isActive: false,
+              },
+            });
+          }
+        }
+
+        // Sequential upserts: duplicate VIN rows are not discarded.
+        // The last occurrence of a VIN supplies its final values.
+        for (const item of mappedRows) {
+          await tx.car.upsert({
+            where: {
+              vin: item.vehicle.vin,
+            },
+            update: item.vehicle,
+            create: item.vehicle,
+          });
+        }
+
+        await tx.importRun.update({
+          where: {
+            id: importRunId,
+          },
+          data: {
+            status: "SUCCESS",
+            finishedAt: new Date(),
+            rowsRead: rows.length,
+            rowsSkipped: 0,
+            message:
+              `Imported ${rows.length} rows. ` +
+              `${insertedCount} inserted, ${updatedCount} updated.`,
+          },
+        });
+      },
+      {
+        maxWait: 10000,
+        timeout: 120000,
+      }
+    );
+
+    databaseCommitted = true;
+
+    console.log("Database transaction committed successfully.");
+
+    // Archive only after the transaction has committed.
     const processedPath = moveFile(filePath, PROCESSED_DIR);
 
-    console.log("--------------------------------");
-    console.log(`File: ${fileName}`);
-    console.log(`Imported: ${mappedRows.length} cars`);
-    console.log(`Skipped: ${rowsSkipped} cars`);
-    console.log(`Processed file: ${processedPath}`);
-    console.log("--------------------------------");
-    console.log(`New vehicles: ${insertedCount}`);
-console.log(`Updated vehicles: ${updatedCount}`);
-console.log(`Total processed: ${mappedRows.length}`);
-console.log(`Skipped: ${rowsSkipped}`);
-
     return {
-  imported: insertedCount,
-  updated: updatedCount,
-  skipped: rowsSkipped,
-  rowsRead,
-  message: `Successfully imported ${insertedCount} new vehicles and updated ${updatedCount} existing vehicles.`,
-};
-
+      success: true,
+      duplicate: false,
+      fileName,
+      fileHash,
+      rowsRead: rows.length,
+      rowsSkipped: 0,
+      insertedCount,
+      updatedCount,
+      dealersProcessed: dealerMap.size,
+      processedPath,
+    };
   } catch (error) {
     console.error(`Import failed for ${fileName}:`, error.message);
 
-    if (importRun) {
+    // Only the process that claimed the hash can mark it FAILED.
+    // Never change a committed SUCCESS record to FAILED.
+    if (
+      ownsImportRun &&
+      importRunId &&
+      !databaseCommitted
+    ) {
       try {
         await prisma.importRun.update({
           where: {
-            id: importRun.id,
+            id: importRunId,
           },
           data: {
             status: "FAILED",
             finishedAt: new Date(),
-            rowsRead,
-            rowsSkipped,
             message: error.message,
           },
         });
-      } catch (updateError) {
+      } catch (logError) {
         console.error(
           "Could not update ImportRun:",
-          updateError.message
+          logError.message
         );
       }
     }
 
-    if (fs.existsSync(filePath)) {
+    // Do not move an already imported file to FAILED if
+    // only its local archive operation failed.
+    if (
+      !databaseCommitted &&
+      !alreadyImported &&
+      ownsImportRun &&
+      fs.existsSync(filePath)
+    ) {
       try {
         const failedPath = moveFile(filePath, FAILED_DIR);
-        console.log(`Moved failed file to: ${failedPath}`);
+        console.error(`Failed file archived: ${failedPath}`);
       } catch (moveError) {
         console.error(
           "Could not move failed file:",
@@ -341,14 +502,13 @@ const run = async () => {
     .filter((file) => file.toLowerCase().endsWith(".csv"))
     .sort();
 
-  if (files.length === 0) {
-    console.log("No CSV files found in feed/inbox.");
-    return;
-  }
-
-  let totalImported = 0;
-  let totalSkipped = 0;
-  let failedFiles = 0;
+  const summary = {
+    discovered: files.length,
+    imported: 0,
+    duplicates: 0,
+    failed: 0,
+    results: [],
+  };
 
   for (const file of files) {
     const filePath = path.join(INBOX_DIR, file);
@@ -356,25 +516,29 @@ const run = async () => {
     try {
       const result = await processFile(filePath);
 
-      totalImported += result.imported;
-      totalSkipped += result.skipped;
+      if (result.duplicate) {
+        summary.duplicates++;
+      } else {
+        summary.imported++;
+      }
+
+      summary.results.push(result);
     } catch (error) {
-      failedFiles++;
-      console.error(`Failed file: ${file}`);
+      summary.failed++;
+
+      summary.results.push({
+        success: false,
+        fileName: file,
+        error: error.message,
+      });
     }
   }
 
-  console.log("========== IMPORT SUMMARY ==========");
-  console.log(`Total imported: ${totalImported}`);
-  console.log(`Total skipped: ${totalSkipped}`);
-  console.log(`Failed files: ${failedFiles}`);
-  console.log("====================================");
+  console.log("========== INVENTORY IMPORT SUMMARY ==========");
+  console.log(summary);
 
-  if (failedFiles > 0) {
-    throw new Error(`${failedFiles} inventory file(s) failed.`);
-  }
+  return summary;
 };
-
 
 module.exports = {
   run,
