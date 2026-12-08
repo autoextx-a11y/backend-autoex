@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { parse } = require("csv-parse/sync");
+const { TextDecoder } = require("node:util");
 
 const prisma = require("../config/prisma");
 const { mapDealer, mapVehicle } = require("./vehicleMapper");
@@ -65,8 +66,153 @@ const calculateFileHash = (filePath) => {
     .digest("hex");
 };
 
+/**
+ * Decode CSV bytes without relying on Buffer.toString() encoding aliases.
+ *
+ * Automatic mode supports:
+ * - UTF-8, including UTF-8 BOM
+ * - UTF-16 little-endian / big-endian, including BOM
+ * - BOM-less UTF-16 when the byte pattern is clearly identifiable
+ * - Windows-1252 as a compatibility fallback for many legacy dealer exports
+ *
+ * For a supplier with a known different encoding, set FEED_ENCODING to a
+ * WHATWG TextDecoder encoding label (for example: shift_jis, gbk, big5,
+ * windows-1251). Prefer UTF-8 for new integrations.
+ */
+const detectBomEncoding = (buffer) => {
+  // Check UTF-32 before UTF-16 because UTF-32 LE begins with the UTF-16 LE BOM.
+  if (
+    buffer.length >= 4 &&
+    ((buffer[0] === 0xff && buffer[1] === 0xfe && buffer[2] === 0x00 && buffer[3] === 0x00) ||
+      (buffer[0] === 0x00 && buffer[1] === 0x00 && buffer[2] === 0xfe && buffer[3] === 0xff))
+  ) {
+    throw new Error(
+      "UTF-32 CSV files are not supported. Please export as UTF-8 or configure the source to provide a supported encoding."
+    );
+  }
+
+  if (
+    buffer.length >= 3 &&
+    buffer[0] === 0xef &&
+    buffer[1] === 0xbb &&
+    buffer[2] === 0xbf
+  ) {
+    return "utf-8";
+  }
+
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    return "utf-16le";
+  }
+
+  if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
+    return "utf-16be";
+  }
+
+  return null;
+};
+
+const detectBomlessUtf16Encoding = (buffer) => {
+  // UTF-16 code units are two bytes. The heuristic is intentionally
+  // conservative to avoid misclassifying ordinary UTF-8 / single-byte CSVs.
+  if (buffer.length < 8 || buffer.length % 2 !== 0) return null;
+
+  const sampleLength = Math.min(buffer.length, 4096);
+  let evenZeroes = 0;
+  let oddZeroes = 0;
+  let evenPositions = 0;
+  let oddPositions = 0;
+
+  for (let index = 0; index < sampleLength; index++) {
+    if (index % 2 === 0) {
+      evenPositions++;
+      if (buffer[index] === 0) evenZeroes++;
+    } else {
+      oddPositions++;
+      if (buffer[index] === 0) oddZeroes++;
+    }
+  }
+
+  const evenRatio = evenZeroes / evenPositions;
+  const oddRatio = oddZeroes / oddPositions;
+
+  if (oddRatio >= 0.25 && oddRatio >= evenRatio * 3) return "utf-16le";
+  if (evenRatio >= 0.25 && evenRatio >= oddRatio * 3) return "utf-16be";
+
+  return null;
+};
+
+const decodeCsvBuffer = (buffer) => {
+  if (!Buffer.isBuffer(buffer)) {
+    throw new TypeError("CSV decoder expected a Buffer");
+  }
+
+  if (buffer.length === 0) {
+    return { content: "", encoding: "utf-8" };
+  }
+
+  const decodeStrictly = (encoding) => {
+    try {
+      return new TextDecoder(encoding, { fatal: true }).decode(buffer);
+    } catch (error) {
+      throw new Error(
+        `Could not decode CSV using ${encoding}: ${error.message}. ` +
+          "Check the supplier's file encoding or set FEED_ENCODING to its documented encoding."
+      );
+    }
+  };
+
+  // A BOM is the most reliable indicator and takes precedence over heuristics.
+  const bomEncoding = detectBomEncoding(buffer);
+  if (bomEncoding) {
+    return {
+      content: decodeStrictly(bomEncoding),
+      encoding: `${bomEncoding} (BOM)`,
+    };
+  }
+
+  // An explicit setting is useful for feeds from international suppliers.
+  const configuredEncoding = String(process.env.FEED_ENCODING || "auto")
+    .trim()
+    .toLowerCase();
+
+  if (configuredEncoding && configuredEncoding !== "auto") {
+    return {
+      content: decodeStrictly(configuredEncoding),
+      encoding: configuredEncoding,
+    };
+  }
+
+  // Detect common BOM-less UTF-16 files before attempting UTF-8.
+  const utf16Encoding = detectBomlessUtf16Encoding(buffer);
+  if (utf16Encoding) {
+    return {
+      content: decodeStrictly(utf16Encoding),
+      encoding: `${utf16Encoding} (heuristic)`,
+    };
+  }
+
+  // UTF-8 is the preferred interchange format. Fatal mode prevents silent
+  // replacement characters from corrupting VINs, names, or other field data.
+  try {
+    return {
+      content: new TextDecoder("utf-8", { fatal: true }).decode(buffer),
+      encoding: "utf-8",
+    };
+  } catch {
+    // Windows-1252 is a common legacy encoding for dealer / spreadsheet CSVs.
+    // TextDecoder supports the encoding label; Buffer.toString() does not.
+    return {
+      content: new TextDecoder("windows-1252").decode(buffer),
+      encoding: "windows-1252 (fallback)",
+    };
+  }
+};
+
 const readCsv = (filePath) => {
-  const content = fs.readFileSync(filePath).toString("windows-1252");
+  const buffer = fs.readFileSync(filePath);
+  const { content, encoding } = decodeCsvBuffer(buffer);
+
+  console.log(`CSV encoding: ${encoding}`);
 
   return parse(content, {
     columns: true,
