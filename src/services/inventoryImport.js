@@ -6,7 +6,14 @@ const { parse } = require("csv-parse/sync");
 const { TextDecoder } = require("node:util");
 
 const prisma = require("../config/prisma");
-const { mapDealer, mapVehicle } = require("./vehicleMapper");
+const {
+  mapDealer,
+  mapVehicle,
+  normalizeFeedMatrix,
+  inferDealerNameFromDescriptions,
+  isValidVin,
+  isPlausibleYear,
+} = require("./vehicleMapper");
 
 const FEED_DIR = path.resolve(
   process.cwd(),
@@ -79,6 +86,34 @@ const calculateFileHash = (filePath) => {
  * WHATWG TextDecoder encoding label (for example: shift_jis, gbk, big5,
  * windows-1251). Prefer UTF-8 for new integrations.
  */
+// Node's TextDecoder implementation may expose ISO-8859-1 behavior for
+// windows-1252 in some server builds. Decode the five-byte punctuation range
+// explicitly so characters such as the em dash are not converted to C1 controls.
+const WINDOWS_1252_SPECIAL = new Map([
+  [0x80, 0x20ac], [0x82, 0x201a], [0x83, 0x0192], [0x84, 0x201e],
+  [0x85, 0x2026], [0x86, 0x2020], [0x87, 0x2021], [0x88, 0x02c6],
+  [0x89, 0x2030], [0x8a, 0x0160], [0x8b, 0x2039], [0x8c, 0x0152],
+  [0x8e, 0x017d], [0x91, 0x2018], [0x92, 0x2019], [0x93, 0x201c],
+  [0x94, 0x201d], [0x95, 0x2022], [0x96, 0x2013], [0x97, 0x2014],
+  [0x98, 0x02dc], [0x99, 0x2122], [0x9a, 0x0161], [0x9b, 0x203a],
+  [0x9c, 0x0153], [0x9e, 0x017e], [0x9f, 0x0178],
+]);
+
+const decodeWindows1252 = (buffer) => {
+  const parts = [];
+  const chunkSize = 8192;
+  for (let offset = 0; offset < buffer.length; offset += chunkSize) {
+    const end = Math.min(buffer.length, offset + chunkSize);
+    const codes = new Array(end - offset);
+    for (let index = offset; index < end; index++) {
+      const byte = buffer[index];
+      codes[index - offset] = WINDOWS_1252_SPECIAL.get(byte) || byte;
+    }
+    parts.push(String.fromCharCode(...codes));
+  }
+  return parts.join("");
+};
+
 const detectBomEncoding = (buffer) => {
   // Check UTF-32 before UTF-16 because UTF-32 LE begins with the UTF-16 LE BOM.
   if (
@@ -176,6 +211,12 @@ const decodeCsvBuffer = (buffer) => {
     .toLowerCase();
 
   if (configuredEncoding && configuredEncoding !== "auto") {
+    if (["windows-1252", "cp1252"].includes(configuredEncoding)) {
+      return {
+        content: decodeWindows1252(buffer),
+        encoding: "windows-1252 (configured)",
+      };
+    }
     return {
       content: decodeStrictly(configuredEncoding),
       encoding: configuredEncoding,
@@ -200,61 +241,199 @@ const decodeCsvBuffer = (buffer) => {
     };
   } catch {
     // Windows-1252 is a common legacy encoding for dealer / spreadsheet CSVs.
-    // TextDecoder supports the encoding label; Buffer.toString() does not.
+    // Decode its punctuation range explicitly for consistent behavior across Node builds.
     return {
-      content: new TextDecoder("windows-1252").decode(buffer),
+      content: decodeWindows1252(buffer),
       encoding: "windows-1252 (fallback)",
     };
   }
 };
 
-const readCsv = (filePath) => {
+const SUPPORTED_DELIMITERS = [",", "\t", "|", ";"];
+
+const getMostCommonWidth = (matrix) => {
+  const counts = new Map();
+  for (const row of matrix) counts.set(row.length, (counts.get(row.length) || 0) + 1);
+  return [...counts.entries()].sort((a, b) => b[1] - a[1])[0] || [0, 0];
+};
+
+const detectDelimiter = (content) => {
+  let best = null;
+
+  for (const delimiter of SUPPORTED_DELIMITERS) {
+    try {
+      const sample = parse(content, {
+        columns: false,
+        bom: true,
+        skip_empty_lines: true,
+        trim: true,
+        delimiter,
+        relax_column_count: true,
+      });
+      const [width, count] = getMostCommonWidth(sample);
+      const consistency = sample.length ? count / sample.length : 0;
+      const score = width > 1 && consistency >= 0.8 ? width * consistency : 0;
+
+      if (!best || score > best.score) best = { delimiter, score, width, consistency };
+    } catch {
+      // Another supported delimiter may correctly parse this supplier's file.
+    }
+  }
+
+  if (!best || best.score === 0) {
+    throw new Error(
+      "Could not identify a supported delimiter. Use comma, tab, pipe, or semicolon-delimited CSV/TXT."
+    );
+  }
+
+  return best.delimiter;
+};
+
+const readInventoryFile = (filePath) => {
+  const extension = path.extname(filePath).toLowerCase();
+  if (![".csv", ".txt"].includes(extension)) {
+    throw new Error(`Unsupported inventory file extension: ${extension || "(none)"}. Use .csv or .txt.`);
+  }
+
   const buffer = fs.readFileSync(filePath);
   const { content, encoding } = decodeCsvBuffer(buffer);
+  console.log(`File encoding: ${encoding}`);
 
-  console.log(`CSV encoding: ${encoding}`);
-
-  return parse(content, {
-    columns: true,
+  const delimiter = detectDelimiter(content);
+  const matrix = parse(content, {
+    columns: false,
     bom: true,
     skip_empty_lines: true,
     trim: true,
-    relax_column_count: false,
+    delimiter,
+    // Missing trailing optional columns are permitted. Required fields are
+    // validated after mapping, row by row, before the database transaction.
+    relax_column_count: true,
   });
+
+  const normalized = normalizeFeedMatrix(matrix);
+  console.log(`Detected delimiter: ${delimiter === "\t" ? "TAB" : JSON.stringify(delimiter)}`);
+  console.log(`Header row detected: ${normalized.headerDetected ? "yes" : "no"}`);
+  console.log(`Feed layout: ${normalized.profile}`);
+
+  const records = normalized.records.map((record, index) => ({
+    ...record,
+    __sourceRowNumber: index + (normalized.headerDetected ? 2 : 1),
+  }));
+
+  return {
+    ...normalized,
+    records,
+    encoding,
+    delimiter,
+  };
+};
+
+const mapAndValidateRows = (feed) => {
+  const dealerNameFallback = inferDealerNameFromDescriptions(feed.records);
+  const mappedRows = [];
+  const dealerMap = new Map();
+
+  for (const row of feed.records) {
+    const rowNumber = row.__sourceRowNumber;
+    try {
+      const dealer = mapDealer(row, dealerNameFallback);
+      const vehicle = mapVehicle(row, dealer.id);
+      validateMappedRow(dealer, vehicle, rowNumber);
+
+      const previousDealer = dealerMap.get(dealer.id);
+      if (previousDealer) {
+        if (dealer.name && previousDealer.name && previousDealer.name !== dealer.name) {
+          throw new Error(`Conflicting dealer names for DealerID ${dealer.id}`);
+        }
+        // Keep an available name and contact value if a later row omits it.
+        dealerMap.set(dealer.id, {
+          ...previousDealer,
+          ...Object.fromEntries(Object.entries(dealer).filter(([, value]) => value !== null && value !== undefined && value !== "")),
+        });
+      } else {
+        dealerMap.set(dealer.id, dealer);
+      }
+      mappedRows.push({ dealer, vehicle, rowNumber });
+    } catch (error) {
+      throw new Error(`Unable to process file row ${rowNumber}: ${error.message}`);
+    }
+  }
+
+  return { mappedRows, dealerMap };
 };
 
 const validateMappedRow = (dealer, vehicle, rowNumber) => {
   const errors = [];
 
-  if (!Number.isInteger(dealer.id)) {
-    errors.push("DealerID must be an integer");
+  if (!Number.isInteger(dealer.id)) errors.push("DealerID must be an integer");
+  if (!vehicle.vin || !isValidVin(vehicle.vin)) errors.push("VIN is missing or is not a valid 17-character VIN");
+  if (!Number.isInteger(vehicle.year) || !isPlausibleYear(vehicle.year)) errors.push("Year is missing or invalid");
+  if (!vehicle.make) errors.push("Make is required");
+  if (!vehicle.model) errors.push("Model is required");
+
+  if (errors.length) throw new Error(`Row ${rowNumber}: ${errors.join("; ")}`);
+};
+
+const OPTIONAL_VEHICLE_FIELDS = [
+  "stockNumber",
+  "trim",
+  "odometer",
+  "price",
+  "interiorColor",
+  "exteriorColor",
+  "transmission",
+  "bodyStyle",
+  "condition",
+  "certified",
+  "engine",
+  "driveTrain",
+  "fuelType",
+  "carfaxUrl",
+  "description",
+  "equipment",
+  "photos",
+  "photosUpdatedAt",
+  "vdpUrl",
+];
+
+const getCreateVehicleData = (vehicle) => ({
+  ...vehicle,
+  certified: vehicle.certified ?? false,
+  equipment: vehicle.equipment || [],
+  photos: vehicle.photos || [],
+});
+
+// A partial feed must not erase optional data already stored for a vehicle.
+// Values that are absent/blank are omitted from UPDATE; explicit false and 0 remain valid.
+const getUpdateVehicleData = (vehicle) => {
+  const update = {
+    dealerId: vehicle.dealerId,
+    year: vehicle.year,
+    make: vehicle.make,
+    model: vehicle.model,
+    isActive: true,
+    lastSeenAt: new Date(),
+  };
+
+  for (const field of OPTIONAL_VEHICLE_FIELDS) {
+    const value = vehicle[field];
+    if (value === null || value === undefined) continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    update[field] = value;
   }
 
-  if (!dealer.name || !String(dealer.name).trim()) {
-    errors.push("Dealer Name is required");
-  }
+  return update;
+};
 
-  if (!vehicle.vin || !String(vehicle.vin).trim()) {
-    errors.push("VIN is required");
+const buildDealerUpdateData = (dealer) => {
+  const update = {};
+  for (const field of ["name", "address", "city", "state", "zip", "phone"]) {
+    const value = dealer[field];
+    if (field === "name" && dealer.nameSource === "description") continue;
+    if (value !== null && value !== undefined && value !== "") update[field] = value;
   }
-
-  if (!Number.isInteger(vehicle.year)) {
-    errors.push("Year must be an integer");
-  }
-
-  if (!vehicle.make || !String(vehicle.make).trim()) {
-    errors.push("Make is required");
-  }
-
-  if (!vehicle.model || !String(vehicle.model).trim()) {
-    errors.push("Model is required");
-  }
-
-  if (errors.length) {
-    throw new Error(
-      `CSV row ${rowNumber}: ${errors.join("; ")}`
-    );
-  }
+  return update;
 };
 
 // Claim a file hash in PostgreSQL.
@@ -380,6 +559,10 @@ const processFile = async (
       throw new Error(`File not found: ${filePath}`);
     }
 
+    if (!/\.(?:csv|txt)$/i.test(fileName)) {
+      throw new Error(`Unsupported inventory file type: ${fileName}. Only .csv and .txt are accepted.`);
+    }
+
     if (!skipAgeCheck) {
       const ageSeconds =
         (Date.now() - fs.statSync(filePath).mtimeMs) / 1000;
@@ -418,52 +601,15 @@ const processFile = async (
       };
     }
 
-    const rows = readCsv(filePath);
+    const feed = readInventoryFile(filePath);
+    const rows = feed.records;
 
-    if (rows.length === 0) {
-      throw new Error("CSV contains no data rows");
-    }
+    if (rows.length === 0) throw new Error("Inventory file contains no data rows");
 
-    console.log(`CSV rows found: ${rows.length}`);
-
-    const mappedRows = [];
-    const dealerMap = new Map();
-
-    // Map every row. Any mapping failure fails the entire file.
-    for (let index = 0; index < rows.length; index++) {
-      const rowNumber = index + 2;
-      const row = rows[index];
-
-      try {
-        const dealer = mapDealer(row);
-
-        const vehicle = mapVehicle(row, dealer.id);
-
-        validateMappedRow(dealer, vehicle, rowNumber);
-
-        const previousDealer = dealerMap.get(dealer.id);
-
-        if (
-          previousDealer &&
-          previousDealer.name !== dealer.name
-        ) {
-          throw new Error(
-            `Conflicting dealer names for DealerID ${dealer.id}`
-          );
-        }
-
-        dealerMap.set(dealer.id, dealer);
-
-        mappedRows.push({
-          dealer,
-          vehicle,
-        });
-      } catch (error) {
-        throw new Error(
-          `Unable to process CSV row ${rowNumber}: ${error.message}`
-        );
-      }
-    }
+    console.log(`Inventory data rows found: ${rows.length}`);
+    const { mappedRows, dealerMap } = mapAndValidateRows(feed);
+    const rowsWithPhotos = mappedRows.filter((item) => item.vehicle.photos.length > 0).length;
+    console.log(`Vehicles with image URLs: ${rowsWithPhotos}/${mappedRows.length}`);
 
     const uniqueVins = [
       ...new Set(mappedRows.map((item) => item.vehicle.vin)),
@@ -474,9 +620,6 @@ const processFile = async (
         vin: {
           in: uniqueVins,
         },
-      },
-      select: {
-        vin: true,
       },
     });
 
@@ -507,20 +650,26 @@ const processFile = async (
     await prisma.$transaction(
       async (tx) => {
         for (const dealer of dealerMap.values()) {
-          await tx.dealer.upsert({
-            where: {
-              id: dealer.id,
-            },
-            update: {
-              name: dealer.name,
-              address: dealer.address,
-              city: dealer.city,
-              state: dealer.state,
-              zip: dealer.zip,
-              phone: dealer.phone,
-            },
-            create: dealer,
+          const existingDealer = await tx.dealer.findUnique({
+            where: { id: dealer.id },
+            select: { id: true, name: true },
           });
+
+          if (existingDealer) {
+            const updateData = buildDealerUpdateData(dealer);
+            if (Object.keys(updateData).length > 0) {
+              await tx.dealer.update({ where: { id: dealer.id }, data: updateData });
+            }
+          } else {
+            if (!dealer.name) {
+              throw new Error(
+                `Dealer ${dealer.id} is not in the database and this feed has no dealer name. ` +
+                "Add DEFAULT_DEALER_NAME to the backend environment or provide a Dealer Name column."
+              );
+            }
+            const { nameSource, ...dealerData } = dealer;
+            await tx.dealer.create({ data: dealerData });
+          }
         }
 
         if (FULL_SNAPSHOT) {
@@ -540,11 +689,9 @@ const processFile = async (
         // The last occurrence of a VIN supplies its final values.
         for (const item of mappedRows) {
           await tx.car.upsert({
-            where: {
-              vin: item.vehicle.vin,
-            },
-            update: item.vehicle,
-            create: item.vehicle,
+            where: { vin: item.vehicle.vin },
+            update: getUpdateVehicleData(item.vehicle),
+            create: getCreateVehicleData(item.vehicle),
           });
         }
 
@@ -645,7 +792,7 @@ const run = async () => {
 
   const files = fs
     .readdirSync(INBOX_DIR)
-    .filter((file) => file.toLowerCase().endsWith(".csv"))
+    .filter((file) => /\.(?:csv|txt)$/i.test(file))
     .sort();
 
   const summary = {

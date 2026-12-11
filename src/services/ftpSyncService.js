@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const {
   listRemoteCsvFiles,
   downloadRemoteFile,
+  moveRemoteFileToProcessed,
 } = require("./ftpService");
 
 const { processFile } = require("./inventoryImport");
@@ -43,6 +44,20 @@ const IGNORED_FILE_HASHES = new Set(
 const MAX_IMPORT_ATTEMPTS = Number(
   process.env.FTP_MAX_IMPORT_ATTEMPTS || 3
 );
+
+/*
+ * A failed file may become importable after a parser or mapper deployment.
+ * Include the importer, mapper, FTP service and this synchronizer in the
+ * fingerprint. A changed implementation resets only the import retry count;
+ * it never clears a recorded successful database commit or archive retry.
+ */
+const IMPORTER_FINGERPRINT = crypto
+  .createHash("sha256")
+  .update(fs.readFileSync(require.resolve("./inventoryImport")))
+  .update(fs.readFileSync(require.resolve("./vehicleMapper")))
+  .update(fs.readFileSync(require.resolve("./ftpService")))
+  .update(fs.readFileSync(__filename))
+  .digest("hex");
 
 if (!["dry-run", "download-only", "production"].includes(SYNC_MODE)) {
   throw new Error(`Invalid FTP_SYNC_MODE: ${SYNC_MODE}`);
@@ -232,12 +247,12 @@ const validateRemoteFile = (file) => {
     typeof file.name !== "string" ||
     path.posix.basename(file.name) !== file.name ||
     file.name.includes("\\") ||
-    !file.name.toLowerCase().endsWith(".csv") ||
+    !/\.(?:csv|txt)$/i.test(file.name) ||
     !Number.isSafeInteger(file.size) ||
     file.size <= 0
   ) {
     throw new Error(
-      "FTP returned invalid CSV file information."
+      "FTP returned invalid inventory file information."
     );
   }
 };
@@ -303,6 +318,132 @@ const downloadAndVerify = async (remoteFile) => {
   }
 };
 
+const clearImportFailureState = (fileState) => {
+  delete fileState.failedFingerprint;
+  delete fileState.failedAttempts;
+  delete fileState.lastError;
+};
+
+const clearArchiveRetryState = (fileState) => {
+  delete fileState.archiveRetryFingerprint;
+  delete fileState.archiveRetryAttempts;
+  delete fileState.lastArchiveError;
+};
+
+/*
+ * Mark a remote file as complete only after the FTP server confirms that the
+ * original has been renamed into its remote processed directory.
+ */
+const markRemoteArchiveComplete = (
+  fileState,
+  fingerprint,
+  archivedHash,
+  remoteArchive
+) => {
+  fileState.completedFingerprint = fingerprint;
+  fileState.completedHash = archivedHash || null;
+  fileState.completedAt = new Date().toISOString();
+
+  fileState.downloadedFingerprint = null;
+  fileState.downloadedHash = null;
+
+  delete fileState.databaseCommittedFingerprint;
+  delete fileState.databaseCommittedHash;
+  delete fileState.databaseCommittedDuplicate;
+  delete fileState.databaseCommittedAt;
+
+  delete fileState.remoteArchivePath;
+
+  clearImportFailureState(fileState);
+  clearArchiveRetryState(fileState);
+
+  if (remoteArchive && remoteArchive.remotePath) {
+    fileState.remoteArchivePath = remoteArchive.remotePath;
+  }
+};
+
+/*
+ * Retry only the FTP archive step after PostgreSQL has already confirmed the
+ * import. This path deliberately does not download or invoke processFile()
+ * again, preventing unnecessary re-import attempts when FTP rename fails.
+ */
+const retryRemoteArchive = async ({
+  remoteFile,
+  fingerprint,
+  fileState,
+  state,
+  summary,
+  countAsRetry = false,
+}) => {
+  let remoteArchive;
+
+  try {
+    if (typeof moveRemoteFileToProcessed !== "function") {
+      throw new Error(
+        "ftpService.moveRemoteFileToProcessed is unavailable. Deploy the matching ftpService.js before enabling remote archiving."
+      );
+    }
+
+    remoteArchive = await moveRemoteFileToProcessed(
+      remoteFile.name
+    );
+  } catch (error) {
+    fileState.archiveRetryFingerprint = fingerprint;
+    fileState.archiveRetryAttempts =
+      (fileState.archiveRetryAttempts || 0) + 1;
+    fileState.lastArchiveError = error.message;
+
+    saveState(state);
+
+    if (summary) {
+      summary.archiveFailed++;
+    }
+
+    console.error(
+      `Database import is already successful, but FTP archiving failed for ${remoteFile.name}. Only the archive step will be retried; the database import will not be repeated.`,
+      error.message
+    );
+
+    return false;
+  }
+
+  // The FTP server confirmed the remote rename. Mark the file complete now.
+  markRemoteArchiveComplete(
+    fileState,
+    fingerprint,
+    fileState.databaseCommittedHash || fileState.downloadedHash,
+    remoteArchive
+  );
+
+  try {
+    saveState(state);
+  } catch (stateError) {
+    // The remote file is already safely archived. Do not report the FTP move
+    // as failed or attempt another database import because local state saving
+    // failed after the remote rename.
+    console.error(
+      `Remote FTP archive succeeded for ${remoteFile.name}, but the local sync state could not be saved.`,
+      stateError.message
+    );
+  }
+
+  if (summary && countAsRetry) {
+    summary.archivedRetries++;
+  }
+
+  console.log(
+    `Remote FTP archive completed: ${remoteFile.name}`
+  );
+
+  if (remoteArchive && remoteArchive.remotePath) {
+    console.log(
+      `Original FTP file archived at: ${remoteArchive.remotePath}`
+    );
+  }
+
+  return true;
+};
+
 const syncFtpFiles = async () => {
   ensureFolders();
 
@@ -323,6 +464,8 @@ const syncFtpFiles = async () => {
     imported: 0,
     duplicates: 0,
     failed: 0,
+    archiveFailed: 0,
+    archivedRetries: 0,
   };
 
   try {
@@ -335,7 +478,7 @@ const syncFtpFiles = async () => {
     summary.discovered = remoteFiles.length;
 
     console.log(
-      `Remote CSV files found: ${remoteFiles.length}`
+      `Remote inventory files found: ${remoteFiles.length}`
     );
 
     for (const remoteFile of remoteFiles) {
@@ -355,10 +498,19 @@ const syncFtpFiles = async () => {
           state[remoteFile.name] = fileState;
         }
 
-        // Do not process an already completed remote version.
-        if (
-          fileState.completedFingerprint === fingerprint
-        ) {
+        /*
+         * Reset exhausted import retries only after importer-related code
+         * changes. Do not reset successful DB commit or archive retry markers.
+         */
+        if (fileState.importerFingerprint !== IMPORTER_FINGERPRINT) {
+          fileState.importerFingerprint = IMPORTER_FINGERPRINT;
+          fileState.failedAttempts = 0;
+          delete fileState.failedFingerprint;
+          delete fileState.lastError;
+        }
+
+        // A remote file is complete only after remote archiving succeeded.
+        if (fileState.completedFingerprint === fingerprint) {
           console.log(
             `Already handled: ${remoteFile.name}`
           );
@@ -366,29 +518,60 @@ const syncFtpFiles = async () => {
         }
 
         // Do not repeatedly process a known excluded file.
-        if (
-          fileState.ignoredFingerprint === fingerprint
-        ) {
+        if (fileState.ignoredFingerprint === fingerprint) {
           console.log(
             `Previously excluded: ${remoteFile.name}`
           );
           continue;
         }
 
-        // Stop after the configured number of failed attempts.
+        /*
+         * Important recovery path: PostgreSQL already committed this exact
+         * remote version, but FTP archiving failed (or the process stopped
+         * between the database commit and the FTP rename). Retry FTP rename
+         * directly. Do not re-download and do not call processFile again.
+         */
+        if (
+          fileState.databaseCommittedFingerprint === fingerprint ||
+          fileState.archiveRetryFingerprint === fingerprint
+        ) {
+          console.log(
+            `Database import already committed; retrying FTP archive only: ${remoteFile.name}`
+          );
+
+          await retryRemoteArchive({
+            remoteFile,
+            fingerprint,
+            fileState,
+            state,
+            summary,
+            countAsRetry: true,
+          });
+
+          continue;
+        }
+
+        // Stop after the configured number of failed database-import attempts.
         if (
           fileState.failedFingerprint === fingerprint &&
-          (fileState.failedAttempts || 0) >=
-            MAX_IMPORT_ATTEMPTS
+          (fileState.failedAttempts || 0) >= MAX_IMPORT_ATTEMPTS
         ) {
           console.log(
             `Maximum import attempts reached; manual review required: ${remoteFile.name}`
           );
+
+          saveState(state);
           continue;
         }
 
-        // Confirm that the remote file has stopped changing.
-        if (!isStable(remoteFile, state)) {
+        // Confirm that the remote file has stopped changing before downloading.
+        const stable = isStable(remoteFile, state);
+
+        // isStable() can replace the state object when a remote file changes.
+        // Refresh the reference so all following updates are saved correctly.
+        fileState = state[remoteFile.name];
+
+        if (!stable) {
           summary.waiting++;
 
           console.log(
@@ -404,7 +587,7 @@ const syncFtpFiles = async () => {
         // Dry run never downloads or imports.
         if (SYNC_MODE === "dry-run") {
           console.log(
-            `[DRY RUN] Stable file detected: ${remoteFile.name}`
+            `[DRY RUN] Stable inventory file detected: ${remoteFile.name}`
           );
 
           console.log(
@@ -421,7 +604,7 @@ const syncFtpFiles = async () => {
 
         let fileHash;
 
-        // Reuse a previously verified download when available.
+        // Reuse a previously verified local download when available.
         const alreadyDownloaded =
           fileState.downloadedFingerprint === fingerprint &&
           fs.existsSync(localPath);
@@ -432,8 +615,17 @@ const syncFtpFiles = async () => {
           );
 
           fileHash = calculateHash(localPath);
+
+          if (
+            fileState.downloadedHash &&
+            fileState.downloadedHash !== fileHash
+          ) {
+            throw new Error(
+              `Local download hash changed unexpectedly for ${remoteFile.name}. The file will not be imported.`
+            );
+          }
         } else {
-          // Never overwrite an unverified local file.
+          // Never overwrite a local file that is not verified by sync state.
           if (fs.existsSync(localPath)) {
             throw new Error(
               `A local file with this name already exists but is not verified by sync state: ${localPath}. Inspect it manually; it will not be overwritten.`
@@ -463,7 +655,7 @@ const syncFtpFiles = async () => {
           );
         }
 
-        // Download-only mode must never call the importer.
+        // Download-only mode never calls the PostgreSQL importer.
         if (SYNC_MODE === "download-only") {
           console.log(
             `[DOWNLOAD ONLY] Saved to feed/inbox: ${remoteFile.name}`
@@ -476,7 +668,7 @@ const syncFtpFiles = async () => {
           continue;
         }
 
-        // Exclude the previously imported sample by its exact content hash.
+        // Exclude previously imported sample data by exact content hash.
         if (IGNORED_FILE_HASHES.has(fileHash)) {
           fileState.ignoredFingerprint = fingerprint;
           fileState.ignoredHash = fileHash;
@@ -492,58 +684,82 @@ const syncFtpFiles = async () => {
           continue;
         }
 
-        // Database ImportRun fileHash is the duplicate authority.
         console.log(
           `Importing: ${remoteFile.name}`
         );
 
+        let result;
+
         try {
-          const result = await processFile(localPath, {
+          result = await processFile(localPath, {
             skipAgeCheck: true,
           });
-
-          fileState.completedFingerprint = fingerprint;
-          fileState.completedHash = fileHash;
-
-          fileState.downloadedFingerprint = null;
-          fileState.downloadedHash = null;
-
-          delete fileState.failedFingerprint;
-          delete fileState.failedAttempts;
-          delete fileState.lastError;
-
-          saveState(state);
-
-          if (result.duplicate) {
-            summary.duplicates++;
-
-            console.log(
-              `Already imported; duplicate skipped: ${remoteFile.name}`
-            );
-          } else {
-            summary.imported++;
-
-            console.log(
-              `Import successful: ${remoteFile.name}`
-            );
-
-            console.log(
-              `Inserted: ${result.insertedCount}, ` +
-              `Updated: ${result.updatedCount}, ` +
-              `Skipped: ${result.rowsSkipped}`
-            );
-          }
         } catch (error) {
+          // Only a failed processing attempt consumes the import retry limit.
           fileState.failedFingerprint = fingerprint;
-
           fileState.failedAttempts =
             (fileState.failedAttempts || 0) + 1;
-
           fileState.lastError = error.message;
 
           saveState(state);
 
           throw error;
+        }
+
+        /*
+         * processFile() returns only after its PostgreSQL transaction succeeds
+         * (or the DB confirms this exact hash was previously imported). Persist
+         * that fact before attempting FTP rename. If the rename fails, the next
+         * cron run retries only the rename, not the database import.
+         */
+        fileState.databaseCommittedFingerprint = fingerprint;
+        fileState.databaseCommittedHash = fileHash;
+        fileState.databaseCommittedDuplicate = Boolean(result.duplicate);
+        fileState.databaseCommittedAt = new Date().toISOString();
+
+        fileState.downloadedFingerprint = null;
+        fileState.downloadedHash = null;
+
+        clearImportFailureState(fileState);
+
+        // Record the commit marker before remote archiving to make recovery safe.
+        saveState(state);
+
+        if (result.duplicate) {
+          summary.duplicates++;
+
+          console.log(
+            `Database already contains this exact file hash; duplicate import skipped: ${remoteFile.name}`
+          );
+        } else {
+          summary.imported++;
+
+          console.log(
+            `PostgreSQL import committed successfully: ${remoteFile.name}`
+          );
+
+          console.log(
+            `Inserted: ${result.insertedCount}, ` +
+            `Updated: ${result.updatedCount}, ` +
+            `Skipped: ${result.rowsSkipped}`
+          );
+        }
+
+        // Archive the original FTP file only after the database commit is saved.
+        await retryRemoteArchive({
+          remoteFile,
+          fingerprint,
+          fileState,
+          state,
+          summary,
+          countAsRetry: false,
+        });
+
+        // The first archive attempt is recorded separately from later retries.
+        if (fileState.completedFingerprint === fingerprint) {
+          console.log(
+            `Remote FTP file archived successfully: ${remoteFile.name}`
+          );
         }
       } catch (error) {
         summary.failed++;

@@ -4,6 +4,8 @@ const cors = require("cors");
 
 const carRoutes = require("./routes/carRoutes");
 const dealerRoutes = require("./routes/dealerRoutes");
+const loanApplicationRoutes = require("./routes/loanApplicationRoutes");
+
 const errorHandler = require("./middlewares/errorHandler");
 
 const app = express();
@@ -22,6 +24,7 @@ app.get("/health", (req, res) => {
 
 app.use("/api/cars", carRoutes);
 app.use("/api/dealer", dealerRoutes);
+app.use("/api/loan-application", loanApplicationRoutes);
 
 app.use(errorHandler);
 
