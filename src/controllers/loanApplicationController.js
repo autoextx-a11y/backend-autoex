@@ -1,107 +1,161 @@
-'use strict';
+
+"use strict";
 
 const {
-  sendLoanApplicationCsvEmail,
-} = require('../services/dealerCenterCsvEmailService');
+  submitLoanApplication: sendToDealerCenter,
+} = require("../services/dealerCenterLoanApplicationService");
 
-function hasObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value);
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function plainObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value
+    : {};
+}
+
+function sendError(res, status, code, message, extra = {}) {
+  return res.status(status).json({
+    success: false,
+    code,
+    message,
+    ...extra,
+  });
+}
+
+function validationError(message, field) {
+  const error = new Error(message);
+  error.code = "INVALID_REQUEST";
+  error.field = field;
+  return error;
+}
+
+function validatePrimaryApplicant(primary) {
+  const firstName = String(primary.first_name || "").trim();
+  const lastName = String(primary.last_name || "").trim();
+
+  const hasContact = [
+    primary.home_phone,
+    primary.mobile_phone,
+    primary.email_address,
+  ].some((value) => String(value || "").trim());
+
+  if (
+    (!firstName && !lastName) ||
+    (!firstName && !hasContact) ||
+    (!lastName && !hasContact)
+  ) {
+    throw validationError(
+      "Enter the applicant's first and last name, or one name plus a phone number or email address.",
+      "primary.first_name"
+    );
+  }
 }
 
 async function submitLoanApplication(req, res) {
   try {
-    const payload = req.body;
+    const body = plainObject(req.body);
 
-    if (
-      !hasObject(payload) ||
-      !hasObject(payload.primary) ||
-      !hasObject(payload.vehicle)
-    ) {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_REQUEST',
-        message: 'Application information is incomplete.',
-      });
+    const submissionId = String(body.submissionId || "").trim();
+
+    if (!UUID_PATTERN.test(submissionId)) {
+      return sendError(
+        res,
+        400,
+        "INVALID_SUBMISSION_ID",
+        "The submission ID is invalid. Refresh the form and try again."
+      );
     }
 
-    const primary = payload.primary;
-    const selected = payload.vehicle.selected_from_inventory;
+    validatePrimaryApplicant(plainObject(body.primary));
+
+    const consent = plainObject(body.consent);
 
     if (
-      !String(primary.first_name || '').trim() ||
-      !String(primary.last_name || '').trim() ||
-      !String(primary.dob || '').trim() ||
-      !String(primary.email_address || '').trim()
+      consent.agree_terms !== "true" &&
+      consent.agree_terms !== true
     ) {
-      return res.status(400).json({
-        success: false,
-        code: 'MISSING_REQUIRED_FIELDS',
-        message: 'First name, last name, date of birth, and email are required.',
-      });
+      return sendError(
+        res,
+        422,
+        "CONSENT_REQUIRED",
+        "You must accept the application authorization before submitting.",
+        { field: "consent.agree_terms" }
+      );
     }
 
-    if (
-      !hasObject(selected) ||
-      !String(selected.stock_number || '').trim() ||
-      !String(selected.model_year || '').trim() ||
-      !String(selected.manufacturer || '').trim() ||
-      !String(selected.model || '').trim()
-    ) {
-      return res.status(400).json({
-        success: false,
-        code: 'VEHICLE_REQUIRED',
-        message: 'Select a vehicle before submitting.',
-      });
-    }
-
-    if (
-      ![primary.home_phone, primary.mobile_phone, primary.other_phone]
-        .some((value) => String(value || '').trim())
-    ) {
-      return res.status(400).json({
-        success: false,
-        code: 'PHONE_REQUIRED',
-        message: 'At least one applicant phone number is required.',
-      });
-    }
-
-    // Send one CSV email. Do not call the XML service or store the application.
-    await sendLoanApplicationCsvEmail(payload);
+    // Forward the application directly.
+    // No Prisma, database lookup, or applicant-data persistence.
+    const result = await sendToDealerCenter(body);
 
     return res.status(200).json({
       success: true,
-      delivery: 'EMAIL_ACCEPTED',
-      message: 'Your application email was sent successfully.',
+      submissionId,
+      prospectId: result.prospectId,
+      message:
+        "Your application was successfully submitted to DealerCenter.",
     });
   } catch (error) {
-    if (error.code === 'CONFIGURATION_ERROR') {
-      return res.status(503).json({
-        success: false,
-        code: 'CONFIGURATION_ERROR',
-        message: 'Loan application email is not configured or approved yet.',
-      });
+    if (error && error.field) {
+      return sendError(
+        res,
+        422,
+        "VALIDATION_ERROR",
+        error.message,
+        { field: error.field }
+      );
     }
 
-    if (error.code === 'EMAIL_NOT_ACCEPTED' ||
-        error.code === 'EMAIL_DELIVERY_FAILED') {
-      return res.status(502).json({
-        success: false,
-        code: error.code,
-        message: 'The application email could not be delivered. Please contact AutoEx.',
-      });
+    const code = error && error.code ? error.code : "";
+
+    if (code === "INVALID_REQUEST") {
+      return sendError(
+        res,
+        422,
+        "VALIDATION_ERROR",
+        error.message
+      );
     }
 
-    // Never log the request body, CSV, applicant details, or raw mail error.
+    if (code === "CONFIGURATION_ERROR") {
+      return sendError(
+        res,
+        503,
+        "DEALER_CENTER_NOT_CONFIGURED",
+        "DealerCenter submission is not configured. Please contact AutoEx."
+      );
+    }
+
+    if (code === "DEALER_CENTER_REJECTED") {
+      return sendError(
+        res,
+        502,
+        "DEALER_CENTER_REJECTED",
+        "DealerCenter rejected the application."
+      );
+    }
+
+    if (code === "SUBMISSION_UNKNOWN") {
+      return sendError(
+        res,
+        504,
+        "SUBMISSION_UNKNOWN",
+        "DealerCenter's response could not be confirmed. Check DealerCenter before retrying."
+      );
+    }
+
+    // Never log applicant information, XML, tokens, or request bodies.
     console.error(
-      '[loan-application] Email submission failed:',
-      error.code || 'UNEXPECTED_ERROR',
+      "Loan application submission failed:",
+      code || "INTERNAL_ERROR"
     );
 
-    return res.status(500).json({
-      success: false,
-      code: 'INTERNAL_ERROR',
-      message: 'The application could not be submitted. Please contact AutoEx.',
-    });
+    return sendError(
+      res,
+      500,
+      "INTERNAL_ERROR",
+      "The application could not be submitted. Please contact AutoEx."
+    );
   }
 }
 
